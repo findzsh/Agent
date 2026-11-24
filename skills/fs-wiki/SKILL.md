@@ -5,7 +5,7 @@ description: 飞书知识库节点的增删改查工具,覆盖 docx 文档和 bi
 
 # fs-wiki
 
-CRUD on Feishu wiki nodes. Two object types: **docx** (markdown documents) and **bitable** (multi-dimensional tables). Standalone: everything it needs lives in this directory.
+管理飞书知识库节点。 Two object types: **docx** (markdown documents) and **bitable** (multi-dimensional tables). Standalone: everything it needs lives in this directory.
 
 入口与 Agent 无关。将 SKILL 设置为本技能安装目录的绝对路径：
 
@@ -25,13 +25,13 @@ Do NOT use for sending messages. This skill locates docs by title under a parent
 
 ## Subcommands
 
-按标题定位时传 `--parent <wiki_url_or_node_token>`，或设置 `FS_WIKI_DEFAULT_PARENT`。使用 `--node-token` 定位已有节点时不需要父节点。标题按原样保留；`--no-ai-prefix` 仅作为兼容参数。
+按标题定位时传 `--parent <wiki_url_or_node_token>`，或设置 `FS_WIKI_DEFAULT_PARENT`。所有子命令都支持在子命令前或后传 `--parent`；两处同时提供时以后者为准。使用 `--node-token` 定位已有节点时不需要父节点。标题按原样保留；`--no-ai-prefix` 仅作为兼容参数。
 
 ### create-or-update-doc
 
 Create a new docx, or update the sibling with the same title. Node token preserved on update so links keep working.
 
-On update it edits at the smallest granularity: each top-level block (heading, paragraph, quote, code, table, one top-level list item with its sub-items) is compared and only changed blocks are replaced / inserted / deleted; for a table whose row/column count is unchanged, only the changed cells are rewritten, so the table keeps its hand-tuned column widths. Adding/removing table rows or columns rewrites that one table (its widths reset; other tables untouched). If blocks cannot be aligned it falls back to section-level, and only then to the stop rule below. stderr shows `按块更新：N 处改动` (or `按章节更新`). If the remote structure cannot be aligned, it **stops without writing** (exit non-zero) — do not work around it by calling wiki.py internals or lark-cli `overwrite`; tell the user, and only after they agree rerun with `--allow-overwrite` (loses hand-tuned widths / comments) or use `--mode append`. Before writing it re-checks the doc version: if someone edited the doc after it was read, it stops without writing. If one edit fails midway, it reports how many planned edits were already applied — `get-doc` and merge before retrying. Local wins: if someone edited a block's text on Feishu and your local block differs, that block is replaced — `get-doc` first and merge.
+On update it edits at the smallest granularity: each top-level block (heading, paragraph, quote, code, table, one top-level list item with its sub-items) is compared and only changed blocks are replaced / inserted / deleted; for a table whose row/column count is unchanged, only the changed cells are rewritten, so the table keeps its hand-tuned column widths. Adding/removing table rows or columns rewrites that one table (its widths reset; other tables untouched). If blocks cannot be aligned it falls back to section-level, and only then to the stop rule below. stderr shows `按块更新：N 处改动` (or `按章节更新`). If the remote structure cannot be aligned, it **stops without writing** (exit non-zero) — do not work around it by calling wiki.py internals or lark-cli `overwrite`; tell the user, and only after they agree rerun with `--allow-overwrite` (loses hand-tuned widths / comments) or use `--mode append`. 块更新和显式整篇覆盖都会在写前复核版本，发现版本变化或无法取得版本时停止写入。这是客户端检查，不是服务端原子锁：复核后到写入之间，以及多次块操作之间，仍存在并发窗口；多人同时编辑时应协调写入。 If one edit fails midway, it reports how many planned edits were already applied — `get-doc` and merge before retrying. Local wins: if someone edited a block's text on Feishu and your local block differs, that block is replaced — `get-doc` first and merge.
 
 ```bash
 python3 "$SKILL/wiki.py" create-or-update-doc \
@@ -50,6 +50,8 @@ python3 "$SKILL/wiki.py" create-or-update-doc \
   --node-token "<wiki_url_or_token>" --mode append --content-file ./summary.md
 ```
 
+`--mode append` 同样支持按标题定位：只追加正文，不修改已有块；需要 lark-cli，缺失时直接报错，不降级覆盖。重复追加并不幂等，网络失败后先读取远端再决定是否重试。
+
 Default `--mode patch` makes the doc match your content block by block (deleting remote blocks that are not in your content) — if the target already has content the user wants to keep, use `--mode append` (or `get-doc` first and merge).
 
 **Maintaining an existing doc**: full writes are only for empty docs. For every later change: `get-doc` the latest version first, merge any remote edits into your local copy, then `create-or-update-doc` — it only touches the blocks / cells you changed.
@@ -62,7 +64,7 @@ Markdown support: headings, paragraphs, bullet / ordered / nested lists, GFM tab
 
 ### get-doc
 
-Print the markdown of a docx (tables, nested lists and inline styles preserved). `--with-meta` prints JSON `{content, revision_id, lossy}`; `--out-file` writes to a file.
+读取 docx 的 Markdown。表格、嵌套列表及受支持的行内样式会保留；红色文本通过同版本 XML 辅助恢复为 `==文本==`。重复文本导致样式无法唯一定位时发出有损读取警告并设置 `lossy=true`，不要将这种副本直接用于覆盖同步。 `--with-meta` prints JSON `{content, revision_id, lossy}`; `--out-file` writes to a file.
 
 ```bash
 python3 "$SKILL/wiki.py" get-doc --title "项目 X 开发说明"
@@ -72,10 +74,12 @@ python3 "$SKILL/wiki.py" get-doc --node-token <token_or_wiki_url>
 ### delete-doc
 
 ```bash
-python3 "$SKILL/wiki.py" delete-doc --title "..."
+python3 "$SKILL/wiki.py" delete-doc --parent <parent_wiki_url> --title "..." --yes
+# 或定位明确的已有 docx 节点
+python3 "$SKILL/wiki.py" delete-doc --node-token <wiki_url_or_token> --yes
 ```
 
-Currently returns `131002 param is invalid` from the wiki delete API; delete in the Feishu UI, or `vendor/lark-cli/node_modules/@larksuite/cli/bin/lark-cli wiki +node-delete --as bot --obj-type docx --yes` (ask the user first).
+删除不可逆，执行前必须取得用户对具体目标的确认。命令要求 `--yes`，通过官方 lark-cli 删除 wiki 节点，并显式设置 `--include-children=false` 保留子节点、提升到父级。缺少 CLI 时停止。输出 `deletion_requested` 和 CLI 返回值；若有异步任务，检查任务状态后才能宣称删除完成。本仓库测试不执行真实远端删除。
 
 ### move-doc
 
@@ -107,7 +111,7 @@ Returns `[{record_id, fields}, ...]`.
 Match one row by `--match-field` and update it in place; insert if absent.
 
 ```bash
-python3 "$SKILL/wiki.py" upsert-bitable-row --node-token <bitable_url> \
+python3 "$SKILL/wiki.py" upsert-bitable-row --node-token <bitable_wiki_url_or_node_token> \
   --match-field 需求ID --fields fields.json
 ```
 
@@ -121,11 +125,11 @@ Destructive: confirm with the user before running.
 
 ## lark-cli (docx body)
 
-`get-doc` / `create-or-update-doc` call the official lark-cli as the app bot. It is installed into `vendor/lark-cli` by `./setup.sh` (or `python3 larkcli.py install`); the version is pinned in `larkcli.py`. It never touches `~/.lark-cli` or the keychain. If lark-cli is missing (or `FS_WIKI_LARK_CLI=off`), fs-wiki falls back to the old implementation: reads drop tables / nested lists; updating a non-empty doc would wipe and rewrite it, so it stops unless `--allow-overwrite` is given. A single table with more than ~250 rows exceeds Feishu's 1000-block-per-write limit in this path and is rejected with a clear error.
+`get-doc` / `create-or-update-doc` call the official lark-cli as the app bot. It is installed into `vendor/lark-cli` by `bash "$SKILL/setup.sh"` (or `python3 larkcli.py install`); the version is pinned in `larkcli.py`. It never touches `~/.lark-cli` or the keychain. If lark-cli is missing (or `FS_WIKI_LARK_CLI=off`), fs-wiki falls back to the old implementation: reads drop tables / nested lists; updating a non-empty doc would wipe and rewrite it, so it stops unless `--allow-overwrite` is given. A single table with more than ~250 rows exceeds Feishu's 1000-block-per-write limit in this path and is rejected with a clear error.
 
 ## Credentials
 
-`LARK_APP_ID` / `LARK_APP_SECRET` come from environment variables first, then `FS_WIKI_ENV` (a dotenv path), then `.env` in this directory (see `.env.example`, keep it `chmod 600`). Never print or commit them.
+`LARK_APP_ID` / `LARK_APP_SECRET` 优先读取环境变量；未提供的项从 `FS_WIKI_ENV` 指定文件读取，未指定文件时读取技能目录的 `.env`。参考 `.env.example`，本地凭据文件使用 `chmod 600`，不要输出或提交。安装脚本不要求必须有 `.env`，依赖安装失败会返回非零状态。
 
 ## Common errors
 
@@ -142,3 +146,5 @@ cd "$SKILL" && python3 -m unittest discover -s tests -p "test_*.py"
 ```
 
 可选 `FEISHU_WIKI_WEB_BASE=https://your-tenant.feishu.cn/wiki/` 用于输出本租户的网页链接；未配置时输出通用飞书链接，访问可能需要租户域名。
+
+列表比较保留相对嵌套深度，兼容两空格和四空格的导出写法；红色样式参与比较，无法从 XML 安全恢复时拒绝自动 patch，不会默认为“没有改动”。其他复杂富文本格式仍受 CLI 导出能力限制。

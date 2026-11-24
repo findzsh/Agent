@@ -203,7 +203,10 @@ def resolve_target(token, args, want_obj_type=None):
         # F4 修复: --node-token 接受完整 wiki URL (含 querystring), 自动提取 token
         # 用 parse_parent 复用同一套正则 (匹配 /wiki/<token>)
         _, real_token = parse_parent(args.node_token)
-        return resolve_node(token, real_token)
+        node = resolve_node(token, real_token)
+        if want_obj_type and node.get("obj_type") != want_obj_type:
+            sys.exit(f"node is {node.get('obj_type')}, not {want_obj_type}")
+        return node
     space_id, parent_node_token = parse_parent(args.parent)
     parent = resolve_node(token, parent_node_token)
     space_id = parent["space_id"]
@@ -768,6 +771,8 @@ def cmd_create_or_update_doc(args):
     if not args.title:
         sys.exit("--title is required (or pass --node-token to write into an existing doc)")
     args.title = _ai_prefixed(args.title, getattr(args, "no_ai_prefix", False))
+    if args.mode == "append" and not larkcli.available():
+        sys.exit("[fs-wiki] append 需要 lark-cli；请先运行 setup.sh")
     token = tenant_access_token()
     if getattr(args, "doc_class", None):
         if not getattr(args, "story_id", None):
@@ -794,7 +799,10 @@ def cmd_create_or_update_doc(args):
         else:
             node = create_wiki_node(token, space_id, parent_node_token, args.title, "docx")
             node_token, document_id, action = node["node_token"], node["obj_token"], "created"
-        _lc_write_doc(token, document_id, args.title, md, args.allow_overwrite)
+        if args.mode == "append":
+            _lc_update(token, document_id, ["--command", "append"], md_compat.to_lark_markdown(md))
+        else:
+            _lc_write_doc(token, document_id, args.title, md, args.allow_overwrite)
         print(f"ok {action} type=docx title={args.title!r} url={wiki_url(node_token)} "
               f"node_token={node_token}")
         return
@@ -890,6 +898,15 @@ def _apply_op(token, document_id, op):
         print(f"[fs-wiki] lark-cli 警告: {w}", file=sys.stderr)
 
 
+def _assert_revision(token, document_id, revision):
+    """写前复核，不能确认版本时停止；这不是服务端原子比较交换。"""
+    current = _docx_revision(token, document_id)
+    if current is None:
+        sys.exit("[fs-wiki] 无法复核远端版本，已停止，没有写入。请检查权限或网络后重试")
+    if str(current) != str(revision):
+        sys.exit(f"[fs-wiki] 读取后文档又被修改过（版本 {revision} → {current}），已停止，没有写入。请重新 get-doc 合并后重试")
+
+
 def _lc_write_doc(token, document_id, title, md, allow_overwrite=False):
     """把本地 Markdown 写进已有 docx，按最小粒度修改：
     1. 块级：只替换 / 插入 / 删除有变化的顶层块；表格行列数不变时只改变化的单元格（保留列宽）
@@ -898,7 +915,10 @@ def _lc_write_doc(token, document_id, title, md, allow_overwrite=False):
        只有 allow_overwrite=True（--allow-overwrite）才整篇覆盖。"""
     local = md_compat.to_lark_markdown(md)
     xml_doc = _lc_fetch(token, document_id, "--detail", "with-ids")
-    rev = str(xml_doc.get("revision_id", -1))
+    revision = xml_doc.get("revision_id")
+    if revision is None or str(revision) == "-1":
+        sys.exit("[fs-wiki] 读取结果缺少版本号，已停止，没有写入")
+    rev = str(revision)
     md_doc = _lc_fetch(token, document_id, "--doc-format", "markdown", "--revision-id", rev)
     remote_md, remote_xml = md_doc.get("content") or "", xml_doc.get("content") or ""
     level = "块"
@@ -911,6 +931,7 @@ def _lc_write_doc(token, document_id, title, md, allow_overwrite=False):
             sys.exit("[fs-wiki] 远端结构无法按章节对齐，已停止，没有写入任何内容。"
                      "整篇覆盖会丢失飞书上手调的列宽、评论和手工改动；"
                      "确认可以覆盖时加 --allow-overwrite 重试，或改用 --mode append")
+        _assert_revision(token, document_id, rev)
         print("[fs-wiki] 远端结构无法按章节对齐，按 --allow-overwrite 整篇覆盖", file=sys.stderr)
         _lc_update(token, document_id, ["--command", "overwrite"],
                    md_compat.title_block(title) + local)
@@ -919,9 +940,7 @@ def _lc_write_doc(token, document_id, title, md, allow_overwrite=False):
         print(f"[fs-wiki] 按{level}更新：0 处改动", file=sys.stderr)
         return
     # 规划用的是 rev 版本的块 ID；--revision-id 实测不会拒绝旧基线写入，所以写前自己复核一次
-    now_rev = _docx_revision(token, document_id)
-    if now_rev is not None and str(now_rev) != rev:
-        sys.exit(f"[fs-wiki] 读取后文档又被修改过（版本 {rev} → {now_rev}），已停止，没有写入。请重新 get-doc 合并后重试")
+    _assert_revision(token, document_id, rev)
     # ops 已按从后往前排序，前面块的 ID 在执行过程中保持有效
     for k, op in enumerate(ops):
         try:
@@ -934,18 +953,23 @@ def _lc_write_doc(token, document_id, title, md, allow_overwrite=False):
 
 def cmd_get_doc(args):
     token = tenant_access_token()
-    if args.node_token:
-        _, real_token = parse_parent(args.node_token)
-        node = resolve_node(token, real_token)
-    else:
-        node = resolve_target(token, args, want_obj_type="docx")
-        if not node:
-            sys.exit(f"docx not found: title={args.title!r}")
+    node = resolve_target(token, args, want_obj_type="docx")
+    if not node:
+        sys.exit(f"docx not found: title={args.title!r}")
     document_id = node["obj_token"]
     if larkcli.available():
-        doc = _lc_fetch(token, document_id, "--doc-format", "markdown")
-        text = md_compat.from_lark_markdown(doc.get("content") or "", node.get("title"))
-        revision_id, lossy = doc.get("revision_id"), False
+        xml_doc = _lc_fetch(token, document_id, "--detail", "with-ids")
+        revision_id = xml_doc.get("revision_id")
+        if revision_id is None:
+            sys.exit("[fs-wiki] 读取结果缺少版本号，无法保证 Markdown 与 XML 来自同一版本")
+        doc = _lc_fetch(token, document_id, "--doc-format", "markdown",
+                        "--revision-id", str(revision_id))
+        exported = doc.get("content") or ""
+        restored = md_compat.restore_red_spans(exported, xml_doc.get("content") or "")
+        lossy = restored is None
+        if lossy:
+            print("[fs-wiki] 无法从 XML 唯一恢复红色样式，读取有损；请勿将此副本直接用于覆盖同步", file=sys.stderr)
+        text = md_compat.from_lark_markdown(exported if lossy else restored, node.get("title"))
     else:
         _warn_degraded("读取：表格、嵌套列表和行内样式会丢失")
         text = blocks_to_text(get_doc_blocks(token, document_id))
@@ -960,16 +984,20 @@ def cmd_get_doc(args):
 
 
 def cmd_delete_doc(args):
+    if not getattr(args, "yes", False):
+        sys.exit("[fs-wiki] 删除不可逆；核对目标并确认后传 --yes。子节点会保留并提升到父节点")
+    if not larkcli.available():
+        sys.exit("[fs-wiki] 删除需要 lark-cli；请先运行 setup.sh，或在飞书界面手动删除")
     token = tenant_access_token()
     node = resolve_target(token, args, want_obj_type="docx")
     if not node:
         sys.exit(f"docx not found: title={args.title!r}")
-    space_id = node["space_id"]
-    node_token = node["node_token"]
-    r = http("DELETE", f"/open-apis/wiki/v2/spaces/{space_id}/nodes/{node_token}", token=token)
-    if r.get("code") != 0:
-        sys.exit(f"delete docx error: {r}")
-    print(f"ok deleted type=docx title={args.title!r} node_token={node_token}")
+    result = _lc(token, ["wiki", "+node-delete", "--node-token", node["node_token"],
+                        "--obj-type", "wiki", "--space-id", node["space_id"],
+                        "--include-children=false", "--yes"])
+    # CLI 可返回异步任务；不把提交删除请求误报为已验证删除完成。
+    print(json.dumps({"action": "deletion_requested", "node_token": node["node_token"],
+                      "result": result}, ensure_ascii=False))
 
 
 def cmd_move_doc(args):
@@ -1182,7 +1210,7 @@ def _load_json_arg(value, flag):
 
 def main():
     p = argparse.ArgumentParser(description="fs-wiki: CRUD on Feishu wiki docx + bitable nodes")
-    p.add_argument("--parent", help="wiki URL or node_token of the parent node; defaults to AI开发说明文档")
+    p.add_argument("--parent", help="wiki URL or node_token of the parent node; defaults to FS_WIKI_DEFAULT_PARENT")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s1 = sub.add_parser("create-or-update-doc")
@@ -1194,13 +1222,10 @@ def main():
                     help="when sections cannot be aligned, overwrite the whole doc instead of "
                          "stopping (loses hand-tuned widths / comments)")
     s1.add_argument("--mode", choices=["patch", "append"], default="patch",
-                    help="with --node-token: patch = make the doc match the content "
+                    help="patch = make the doc match the content "
                          "(only changed sections touched); append = add to the end")
     s1.add_argument("--content", help="markdown content (string)")
     s1.add_argument("--content-file", help="path to a markdown file")
-    s1.add_argument("--parent",
-                    help="parent node URL or token; defaults to AI开发说明文档. "
-                         "Ignored when --doc-class is given.")
     s1.add_argument("--doc-class",
                     choices=["requirement", "design", "project", "develop", "test"],
                     help="enable three-tier resolver: place under "
@@ -1227,7 +1252,9 @@ def main():
     s2.set_defaults(func=cmd_get_doc)
 
     s3 = sub.add_parser("delete-doc")
-    s3.add_argument("--title", required=True)
+    s3.add_argument("--title")
+    s3.add_argument("--node-token", help="existing docx wiki URL or node token")
+    s3.add_argument("--yes", action="store_true", help="confirm irreversible deletion; preserve children")
     s3.set_defaults(func=cmd_delete_doc)
 
     s3m = sub.add_parser("move-doc",
@@ -1267,6 +1294,10 @@ def main():
                     help="JSON object {field_name: value} or path to such a file; "
                          "must contain --match-field")
     s7.set_defaults(func=cmd_upsert_bitable_row)
+
+    for parser in sub.choices.values():
+        parser.add_argument("--parent", default=argparse.SUPPRESS,
+                            help="parent wiki URL or node token; ignored with --doc-class")
 
     args = p.parse_args()
     args.func(args)

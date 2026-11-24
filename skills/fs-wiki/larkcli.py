@@ -155,8 +155,8 @@ def install() -> int:
         print("⚠ npm 不在 PATH，跳过 lark-cli 安装（fs-wiki 降级运行）。装 Node.js 后重试", file=sys.stderr)
         return 1
     vendor_dir().mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run([npm, "install", "--prefix", str(vendor_dir()), "--no-fund",
-                           "--no-audit", "--silent", f"@larksuite/cli@{PINNED_VERSION}"])
+    proc = subprocess.run([npm, "ci", "--prefix", str(vendor_dir()), "--no-fund",
+                           "--no-audit", "--silent"])
     if proc.returncode == 0 and vendored_binary().is_file():
         print(f"✓ lark-cli {PINNED_VERSION} 已安装到 {vendor_dir()}")
         return 0

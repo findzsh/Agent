@@ -11,7 +11,7 @@ lark-cli 的 `--doc-format markdown` 与 fs-wiki 历来接受的 Markdown 有几
   * 图片沿用旧行为渲染成文字 `[图片: 地址]`（不让 lark-cli 去下载）
   * 代码块、行内代码原样保留
 - `from_lark_markdown`：lark-cli 导出 → 本地 Markdown（去掉 `<title>` 行、去转义、表格分隔行补成 `---`）
-- `comparable`：两边比较前的规范化（去转义、去 span、统一列表/表格写法、压空白）
+- `comparable`：两边比较前的规范化（去转义、保留样式和列表层级、统一列表/表格写法）
 - `plan_section_ops`：本地与远端按"标题"切成章节，只为有变化的章节生成 lark-cli 操作
 """
 
@@ -167,7 +167,8 @@ def from_lark_markdown(md: str, title: Optional[str] = None) -> str:
             n = len(line.strip().strip("|").split("|"))
             lines.append("|" + "|".join(["---"] * n) + "|")
         else:
-            lines.append(_map_outside_code_spans(line, lambda t: _UNESCAPE_RE.sub(r"\1", t)))
+            lines.append(_map_outside_code_spans(line, lambda t: _UNESCAPE_RE.sub(
+                r"\1", re.sub(r'<span\s+text-color=[\"\']red[\"\']>(.*?)</span>', r"==\1==", t))))
     while lines and not lines[0].strip():
         lines.pop(0)
     if not any(l.strip() for l in lines):
@@ -212,17 +213,16 @@ def _space_blocks(lines: List[str]) -> List[str]:
 
 # ---- 比较 ----------------------------------------------------------------
 
-_SPAN_TAG_RE = re.compile(r"</?span\b[^>]*>")
 _ANY_ESCAPE_RE = re.compile(r"\\(.)")
 
 
 def comparable(md: str) -> str:
     """规范化成比较用的文本。两边都应先转成"lark-cli 形态"再调用本函数。
 
-    ponytail: 行首缩进被去掉，只改嵌套层级（不改文字）的变更判断为"相同"；
-    需要识别时改成按缩进深度编号。
+    列表按相对缩进深度比较，兼容两空格与四空格导出；保留 span 样式。
     """
     out = []
+    list_indents = []
     for line, in_code in _iter_lines(md):
         if in_code:
             out.append(line.rstrip())
@@ -233,14 +233,23 @@ def comparable(md: str) -> str:
         if _is_table_sep(s):
             out.append("|-|")
             continue
-        s = _SPAN_TAG_RE.sub("", s)
+        depth = ""
+        if _LIST_LINE_RE.match(line):
+            indent = len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip())
+            while list_indents and indent < list_indents[-1]:
+                list_indents.pop()
+            if not list_indents or indent > list_indents[-1]:
+                list_indents.append(indent)
+            depth = "  " * (len(list_indents) - 1)
+        else:
+            list_indents.clear()
         s = _ANY_ESCAPE_RE.sub(r"\1", s)
         s = re.sub(r"^[*+]\s+", "- ", s)
         s = re.sub(r"^\d+[.)]\s+", "1. ", s)
         if s.startswith("|"):
             s = "|".join(c.strip() for c in s.strip("|").split("|"))
         s = re.sub(r"\s+", " ", s)
-        out.append(s)
+        out.append(depth + s)
     return "\n".join(out)
 
 
@@ -456,8 +465,33 @@ def _table_cell_ops(remote_block: str, local_block: str, cells) -> Optional[List
     return ops
 
 
+def restore_red_spans(remote_md: str, remote_xml: str) -> Optional[str]:
+    try:
+        root = ET.fromstring(f"<root>{remote_xml}</root>")
+    except ET.ParseError:
+        return None
+    red_texts = ["".join(el.itertext()) for el in root.iter("span")
+                 if el.get("text-color", "").lower() == "red"]
+    result = remote_md
+    for text in dict.fromkeys(red_texts):
+        if not text:
+            continue
+        escaped = _escape_plain(text)
+        styled = f'<span text-color="red">{escaped}</span>'
+        if styled in result:
+            continue
+        # 重复文字或跨块格式不能安全推断：让调用方拒绝不确定的 patch。
+        if result.count(escaped) != 1 or red_texts.count(text) != 1:
+            return None
+        result = result.replace(escaped, styled, 1)
+    return result
+
+
 def plan_block_ops(local_lark_md: str, remote_md: str, remote_xml: str) -> Optional[List[dict]]:
     """块级操作列表（从后往前排序）；块数与 XML 对不上返回 None，调用方退回章节级。"""
+    remote_md = restore_red_spans(remote_md, remote_xml)
+    if remote_md is None:
+        return None
     rblocks = remote_blocks(remote_xml)
     if rblocks is None:
         return None
@@ -509,6 +543,9 @@ def plan_section_ops(local_lark_md: str, remote_md: str,
     返回 None 表示远端结构对不上，调用方应整篇覆盖。
     每个操作是 {"command": ..., 其余 lark-cli 参数}，content 为 lark-cli 形态 Markdown。
     """
+    remote_md = restore_red_spans(remote_md, remote_xml)
+    if remote_md is None:
+        return None
     ids = remote_section_ids(remote_xml)
     if ids is None:
         return None
@@ -553,6 +590,6 @@ if __name__ == "__main__":
     lark = to_lark_markdown(src)
     assert "\\<id>" in lark and "\\$1" in lark and 'text-color="red"' in lark, lark
     assert "a (./x.md)" in lark and "`<code>`" in lark, lark
-    assert comparable(lark) == comparable("# 标题\n\n<id> 与 \\$1 红 a (./x.md) `<code>`"), \
+    assert comparable(lark) == comparable('# 标题\n\n<id> 与 \\$1 <span text-color="red">红</span> a (./x.md) `<code>`'), \
         (comparable(lark),)
     print("md_compat self-check ok")

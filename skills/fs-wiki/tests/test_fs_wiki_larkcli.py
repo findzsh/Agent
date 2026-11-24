@@ -61,7 +61,7 @@ class FromLarkMarkdownTest(unittest.TestCase):
 class ComparableTest(unittest.TestCase):
     def test_roundtrip_equivalents_compare_equal(self):
         local = "# 一\n\n<id> ==红== 价格 $1\n\n| 列A | 列B |\n|---|:---:|\n| a1 | b1 |\n\n* 一级\n    * 二级\n"
-        remote_export = "# 一\n<id> 红 价格 \\$1\n| 列A | 列B |\n|-|-|\n| a1 | b1 |\n- 一级\n\n  - 二级\n"
+        remote_export = '# 一\n<id> <span text-color="red">红</span> 价格 \\$1\n| 列A | 列B |\n|-|-|\n| a1 | b1 |\n- 一级\n\n  - 二级\n'
         self.assertEqual(mc.comparable(mc.to_lark_markdown(local)), mc.comparable(remote_export))
 
     def test_cell_change_detected(self):

@@ -1,5 +1,5 @@
 {
   "dependencies": {
-    "@larksuite/cli": "^1.0.99"
+    "@larksuite/cli": "1.0.99"
   }
 }
