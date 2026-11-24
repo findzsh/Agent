@@ -12,10 +12,8 @@ if ! .venv/bin/python -c "import fontTools, brotli" 2>/dev/null; then
 fi
 echo "  ✓ Python：$(.venv/bin/python -c 'import fontTools; print("fonttools", fontTools.version)')"
 if command -v npm >/dev/null; then
-  if ! node -e "require.resolve('playwright-core');require.resolve('pngjs');require.resolve('pixelmatch')" 2>/dev/null; then
-    echo "  安装 Node 依赖"
-    npm install --silent --no-audit --no-fund
-  fi
+  echo "  按锁文件安装 Node 依赖"
+  npm ci --silent --no-audit --no-fund
   echo "  ✓ Node：playwright-core $(node -p "require('playwright-core/package.json').version")"
 else
   echo "  ! 未找到 npm：拆分与校验可用，浏览器像素比对（browser_check.mjs）不可用"

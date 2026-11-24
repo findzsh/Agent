@@ -13,7 +13,7 @@ SKILL=/path/to/agent/skills/font-subset
 PY="$SKILL/.venv/bin/python"
 ```
 
-首次使用（或 `.venv` / `node_modules` 不存在、brew 升级 Python 后 venv 失效）先执行 `bash "$SKILL/setup.sh"`，可重复执行。依赖：系统 `python3`、`node`/`npm`、本机 Google Chrome（其他路径用 `CHROME_PATH` 环境变量或 `--chrome` 指定）。
+首次使用（或 `.venv` / `node_modules` 不存在、brew 升级 Python 后 venv 失效）先执行 `bash "$SKILL/setup.sh"`，可重复执行。依赖：Python 3.10+、Node.js 22.19+ / npm、本机 Google Chrome（支持中文、空格安装目录；其他路径用 `CHROME_PATH` 环境变量或 `--chrome` 指定）。
 
 ## 何时用
 
@@ -103,7 +103,7 @@ node "$SKILL/scripts/browser_check.mjs" --font <源字体> --css <输出目录>/
 | `--text` | 额外严格比对的文本，调用方保证只落在一个分片内（如拉丁字体的 kerning / 连字样例） |
 | `--keep` | 保留比对页面与差异图（默认通过后删除，严格段失败时自动保留） |
 
-判定：每片单独一段（字符全部来自该片）和 `--text` 段像素差必须为 0；混排段（所有片抽样拼在一起）只报告；不得有失败请求，FontFace 不得为 `error`。可变字体在 wght 轴 min / default / max 三档字重各渲染一遍，静态字体用 CSS 里的字重。退出码 0 通过，1 不通过。
+判定：每片单独一段（字符全部来自该片）和 `--text` 段像素差必须为 0；混排段（所有片抽样拼在一起）只报告；不得有失败请求，FontFace 不得为 `error`；同时显式等待源字体和分片字体加载，源字体必须处于 `loaded` 状态，避免系统回退字体造成假通过。没有可见抽样字符时不判通过。源字体不固定声明为 WOFF2，由浏览器识别 TTF/OTF/WOFF/WOFF2。可变字体在 wght 轴 min / default / max 三档字重各渲染一遍，静态字体用 CSS 里的字重。退出码 0 通过，1 不通过。
 
 ### 4. 交付
 
@@ -120,3 +120,13 @@ node "$SKILL/scripts/browser_check.mjs" --font <源字体> --css <输出目录>/
 - **校验失败不得产出**：任何一项校验不通过都不要交付，也不要手工拼 CSS 绕过。按报错里的码点扩大分片范围或加 `extraShards` 后重跑。
 - **CSS 字重与源字体一致**：可变字体 `--css-weight` 写轴范围（如 `"100 900"`），否则浏览器只在声明的单一字重上使用该字体，其他字重会合成加粗。
 - **`.venv` 失效**：brew 升级 Python 大版本后 venv 软链会断，重新执行 `setup.sh` 会自动重建。
+
+## 回归检查
+
+安装依赖后执行（需要 Chrome，`CHROME_PATH` 可覆盖默认路径）：
+
+```bash
+"$PY" -m unittest discover -s "$SKILL/tests" -p 'test_*.py'
+```
+
+测试在本地生成最小字体，覆盖 TTF、OTF、WOFF、WOFF2、中文空格路径与默认 CDN 占位符；不会下载字体或上传产物。Node 依赖通过纳入版本控制的锁文件执行 `npm ci`，不升级依赖版本。
