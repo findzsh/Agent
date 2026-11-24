@@ -53,3 +53,25 @@ test('summarizeResources 按资源类型统计', () => {
   assert.equal(result.byType.script.requests, 1);
   assert.equal(result.byType.image.failedRequests, 1);
 });
+
+test('sanitizeUrl 移除 userinfo、敏感 fragment 和 api_key', () => {
+  const result = sanitizeUrl('https://alice:private@example.com/a?api_key=hidden&page=2#access_token=fragSecret');
+  for (const secret of ['alice', 'private', 'hidden', 'fragSecret']) assert.ok(!result.includes(secret));
+  assert.ok(result.includes('page=2'));
+});
+
+test('原始报告、错误和截图统一脱敏且不修改输入', async () => {
+  const { createRedactor } = await import('./lib.mjs');
+  const input = {requestedUrl:'http://example.com/?token=sourceSecret', audits:{resource:{details:{items:[{url:'https://example.com/a?api_key=redirectSecret'}]}}, screenshot:{data:'data:image/png;base64,abc'}}, error:'failed sourceSecret at http://example.com/?token=sourceSecret', token:'plainSecret'};
+  const output = createRedactor(input.requestedUrl)(input);
+  const text = JSON.stringify(output);
+  for (const secret of ['sourceSecret', 'redirectSecret', 'plainSecret', 'base64,abc']) assert.ok(!text.includes(secret));
+  assert.ok(input.error.includes('sourceSecret'));
+});
+
+test('脱敏输入参数值不应改写结构字段名', async () => {
+  const { createRedactor } = await import('./lib.mjs');
+  const result = createRedactor('https://example.com/?token=cpu')({cpu:{cpuTimeMs:10}, message:'cpu'});
+  assert.deepEqual(result.cpu, {cpuTimeMs:10});
+  assert.equal(result.message, 'REDACTED');
+});

@@ -3,11 +3,15 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import { pathToFileURL } from 'node:url';
 import { launch } from 'chrome-launcher';
 import lighthouse from 'lighthouse';
 import desktopConfig from 'lighthouse/core/config/desktop-config.js';
+import { emulate } from 'lighthouse/core/lib/emulation.js';
 import {
   aggregateRuns,
+  createRedactor,
+  sanitizeText,
   environmentFingerprint,
   extractLighthouseRun,
   renderMarkdown,
@@ -109,48 +113,84 @@ function timestamp() {
   return new Date().toISOString().replace(/[:.]/g, '-');
 }
 
-async function writeJson(file, value) {
-  await fs.writeFile(file, `${JSON.stringify(value, null, 2)}\n`);
+async function writeJson(file, value, redact = createRedactor()) {
+  await fs.writeFile(file, `${JSON.stringify(redact(value), null, 2)}\n`);
 }
 
-class CdpConnection {
-  constructor(socket) {
+export class CdpConnection {
+  constructor(socket, timeoutMs = 5000) {
     this.socket = socket;
+    this.timeoutMs = timeoutMs;
     this.nextId = 1;
     this.pending = new Map();
-    socket.addEventListener('message', (event) => {
-      const message = JSON.parse(event.data);
-      if (!message.id) return;
+    this.closed = false;
+    socket.addEventListener('message', event => {
+      let message;
+      try { message = JSON.parse(event.data); } catch { return; }
       const pending = this.pending.get(message.id);
       if (!pending) return;
       this.pending.delete(message.id);
+      clearTimeout(pending.timer);
       if (message.error) pending.reject(new Error(message.error.message));
       else pending.resolve(message.result);
     });
-    socket.addEventListener('close', () => {
-      for (const pending of this.pending.values()) pending.reject(new Error('CDP 连接已关闭'));
-      this.pending.clear();
-    });
+    socket.addEventListener('close', () => this.rejectPending());
+    socket.addEventListener('error', () => this.close());
   }
 
-  static async connect(url) {
+  rejectPending() {
+    this.closed = true;
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error('CDP 连接已关闭'));
+    }
+    this.pending.clear();
+  }
+
+  static async connect(url, timeoutMs = 5000) {
     const socket = new WebSocket(url);
     await new Promise((resolve, reject) => {
-      socket.addEventListener('open', resolve, { once: true });
-      socket.addEventListener('error', () => reject(new Error(`无法连接 CDP：${url}`)), { once: true });
+      const timer = setTimeout(() => finish(new Error('CDP 连接超时')), timeoutMs);
+      const opened = () => finish();
+      const failed = () => finish(new Error('无法连接 CDP'));
+      const finish = error => {
+        clearTimeout(timer);
+        socket.removeEventListener('open', opened);
+        socket.removeEventListener('error', failed);
+        socket.removeEventListener('close', failed);
+        if (error) {
+          socket.addEventListener('error', () => {}, { once: true });
+          socket.close();
+          reject(error);
+        } else resolve();
+      };
+      socket.addEventListener('open', opened, { once: true });
+      socket.addEventListener('error', failed, { once: true });
+      socket.addEventListener('close', failed, { once: true });
     });
-    return new CdpConnection(socket);
+    return new CdpConnection(socket, timeoutMs);
   }
 
   call(method, params = {}) {
+    if (this.closed || this.socket.readyState !== 1) return Promise.reject(new Error('CDP 连接已关闭'));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.socket.send(JSON.stringify({ id, method, params }));
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP 请求超时：${method}`));
+      }, this.timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try { this.socket.send(JSON.stringify({ id, method, params })); }
+      catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      }
     });
   }
 
   close() {
+    this.rejectPending();
     this.socket.close();
   }
 }
@@ -175,7 +215,7 @@ async function connectBrowser(port) {
   throw lastError;
 }
 
-class CpuSampler {
+export class CpuSampler {
   constructor(connection, intervalMs) {
     this.connection = connection;
     this.intervalMs = intervalMs;
@@ -215,36 +255,55 @@ class CpuSampler {
   }
 
   async stop() {
+    if (!this.running) return;
     this.running = false;
     clearTimeout(this.timer);
-    try { await this.sample(); } catch { /* 保留已有样本 */ }
+    try { await this.inFlight; } catch { /* 保留已有样本 */ }
   }
 }
 
-async function openObservedPage(port, url, selector, timeoutMs) {
-  const endpoint = `http://127.0.0.1:${port}/json/new?${encodeURIComponent(url)}`;
+export async function openObservedPage(port, url, selector, timeoutMs, settings) {
+  // 在 about:blank 上先设置模拟条件，再导航，避免首次请求使用桌面 UA。
+  const endpoint = `http://127.0.0.1:${port}/json/new?about:blank`;
   const response = await fetch(endpoint, { method: 'PUT', signal: AbortSignal.timeout(5000) });
   if (!response.ok) throw new Error(`创建稳定期页面失败：HTTP ${response.status}`);
   const target = await response.json();
   const page = await CdpConnection.connect(target.webSocketDebuggerUrl);
-  await page.call('Runtime.enable');
-  await page.call('Page.enable');
-
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < timeoutMs) {
-    const expression = `document.readyState === 'complete' && ${selector
-      ? `Boolean(document.querySelector(${JSON.stringify(selector)}))`
-      : 'true'}`;
-    try {
-      const result = await page.call('Runtime.evaluate', { expression, returnByValue: true });
-      if (result.result?.value === true) return page;
-    } catch {
-      // 页面导航时执行上下文会短暂失效，下一轮重试。
+  try {
+    await page.call('Runtime.enable');
+    await page.call('Page.enable');
+    await emulate({ sendCommand: (method, params) => page.call(method, params) }, settings);
+    const navigation = await page.call('Page.navigate', { url });
+    if (navigation.errorText) throw new Error(`稳定期页面导航失败：${navigation.errorText}`);
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < timeoutMs) {
+      const expression = `location.href !== 'about:blank' && document.readyState === 'complete' && ${selector
+        ? `Boolean(document.querySelector(${JSON.stringify(selector)}))`
+        : 'true'}`;
+      try {
+        const result = await page.call('Runtime.evaluate', { expression, returnByValue: true });
+        if (result.exceptionDetails) throw new Error('稳定期页面选择器无效');
+        if (result.result?.value === true) return page;
+      } catch (error) {
+        if (!error.message.includes('context') && !error.message.includes('Context')) throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
     }
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    throw new Error(selector ? `等待选择器超时：${selector}` : '等待稳定期页面加载超时');
+  } catch (error) {
+    page.close();
+    throw error;
   }
-  page.close();
-  throw new Error(selector ? `等待选择器超时：${selector}` : '等待稳定期页面加载超时');
+}
+
+async function withTimeout(work, timeoutMs) {
+  let timer;
+  try {
+    return await Promise.race([
+      work,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Lighthouse 超时')), timeoutMs); }),
+    ]);
+  } finally { clearTimeout(timer); }
 }
 
 function samplesBetween(samples, startMs, endMs) {
@@ -263,7 +322,7 @@ async function runLighthouse(url, port, options) {
     disableStorageReset: options.cache === 'warm',
   };
   const config = options.profile === 'desktop' ? desktopConfig : undefined;
-  const result = await lighthouse(url, flags, config);
+  const result = await withTimeout(lighthouse(url, flags, config), options.timeoutMs);
   if (!result?.lhr) throw new Error('Lighthouse 未返回报告');
   if (result.lhr.runtimeError) {
     throw new Error(`Lighthouse 运行错误：${result.lhr.runtimeError.code} ${result.lhr.runtimeError.message}`);
@@ -286,6 +345,8 @@ async function runAttempt(options, attempt, runsDir) {
   });
 
   let browser;
+  let sampler;
+  let observedPage;
   try {
     browser = await connectBrowser(chrome.port);
     if (options.cache === 'warm') {
@@ -293,18 +354,15 @@ async function runAttempt(options, attempt, runsDir) {
       await runLighthouse(options.url, chrome.port, options);
     }
 
-    const sampler = new CpuSampler(browser.connection, options.samplingMs);
+    sampler = new CpuSampler(browser.connection, options.samplingMs);
     await sampler.start();
     const loadingStartMs = sampler.samples.at(-1).timestampMs;
-    const lhr = await Promise.race([
-      runLighthouse(options.url, chrome.port, options),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Lighthouse 超时')), options.timeoutMs)),
-    ]);
+    const lhr = await runLighthouse(options.url, chrome.port, options);
     const loadingEndMs = await sampler.mark();
 
     // Lighthouse 可能关闭审计标签页；稳定期使用同一隔离 Chrome 中的新标签页，
     // 等页面完全就绪后再开始计时，页面导航 CPU 不计入任一阶段。
-    const observedPage = await openObservedPage(chrome.port, options.url, options.waitFor, options.timeoutMs);
+    observedPage = await openObservedPage(chrome.port, options.url, options.waitFor, options.timeoutMs, lhr.configSettings);
     const settledStartMs = await sampler.mark();
     await new Promise((resolve) => setTimeout(resolve, options.settledMs));
     const settledEndMs = await sampler.mark();
@@ -312,7 +370,7 @@ async function runAttempt(options, attempt, runsDir) {
     await sampler.stop();
 
     const rawFile = `run-${String(attempt).padStart(2, '0')}.json`;
-    await writeJson(path.join(runsDir, rawFile), lhr);
+    await writeJson(path.join(runsDir, rawFile), lhr, createRedactor(options.url));
     const logicalCpuCount = os.cpus().length;
     return {
       attempt,
@@ -324,7 +382,9 @@ async function runAttempt(options, attempt, runsDir) {
       },
     };
   } finally {
+    observedPage?.close();
     browser?.connection.close();
+    await sampler?.stop();
     await chrome.kill();
   }
 }
@@ -353,7 +413,7 @@ async function main() {
   try {
     options = parseArgs(process.argv.slice(2));
   } catch (error) {
-    console.error(`参数错误：${error.message}\n\n${HELP}`);
+    console.error(`参数错误：${sanitizeText(error.message)}\n\n${HELP}`);
     process.exitCode = 2;
     return;
   }
@@ -362,10 +422,11 @@ async function main() {
     return;
   }
 
+  const redact = createRedactor(options.url);
   const startedAt = new Date().toISOString();
   const inferredLabel = `${new URL(options.url).hostname}-${timestamp()}`;
   options.label ??= inferredLabel;
-  const outputDir = path.resolve(options.output ?? path.join(process.cwd(), 'web-performance-results', slug(options.label)));
+  const outputDir = path.resolve(options.output ?? path.join(process.cwd(), 'web-performance-results', slug(redact(options.label))));
   const runsDir = path.join(outputDir, 'runs');
   const errorsDir = path.join(outputDir, 'errors');
   await fs.mkdir(runsDir, { recursive: true });
@@ -375,7 +436,7 @@ async function main() {
   const failures = [];
   const maxAttempts = options.runs * 2;
   console.log(`测量 ${sanitizeUrl(options.url)}`);
-  console.log(`目标 ${options.runs} 个有效样本，输出 ${outputDir}`);
+  console.log(`目标 ${options.runs} 个有效样本，输出 ${redact(outputDir)}`);
 
   for (let attempt = 1; attempt <= maxAttempts && validRuns.length < options.runs; attempt += 1) {
     console.log(`[${attempt}/${maxAttempts}] 开始，已有 ${validRuns.length}/${options.runs} 个有效样本`);
@@ -384,14 +445,14 @@ async function main() {
       validRuns.push(run);
       console.log(`  完成：LCP ${Math.round(run.lighthouse.metrics.lcpMs)}ms，Chrome CPU ${run.cpu.loading.chrome?.averageCorePercent ?? '未采集'}%`);
     } catch (error) {
-      failures.push({ attempt, timestamp: new Date().toISOString(), message: error.message, stack: error.stack });
-      console.error(`  失败：${error.message}`);
+      failures.push({ attempt, timestamp: new Date().toISOString(), message: redact(error.message), stack: redact(error.stack) });
+      console.error(`  失败：${redact(error.message)}`);
     }
   }
 
   await writeJson(path.join(errorsDir, 'failed-runs.json'), failures);
   if (!validRuns.length) {
-    console.error(`没有有效样本，错误详情：${path.join(errorsDir, 'failed-runs.json')}`);
+    console.error(`没有有效样本，错误详情：${redact(path.join(errorsDir, 'failed-runs.json'))}`);
     process.exitCode = 1;
     return;
   }
@@ -399,9 +460,13 @@ async function main() {
   const first = validRuns[0].lighthouse;
   const logicalCpuCount = os.cpus().length;
   const chromeMajor = majorVersion(first.userAgent ?? first.environment?.hostUserAgent);
-  const profileId = `${options.profile}-${options.cache}-v1`;
+  const profileId = `${options.profile}-${options.cache}-v2`;
   const fingerprintSource = {
     profileId,
+    os: `${os.type()} ${os.release()} ${os.arch()}`,
+    cpuModel: os.cpus()[0]?.model ?? "unknown",
+    totalMemoryBytes: os.totalmem(),
+    headed: options.headed,
     chromeMajor,
     lighthouseVersion: first.lighthouseVersion,
     logicalCpuCount,
@@ -473,13 +538,19 @@ async function main() {
     },
   };
 
-  await writeJson(path.join(outputDir, 'environment.json'), environment);
-  await writeJson(path.join(outputDir, 'summary.json'), summary);
-  await fs.writeFile(path.join(outputDir, 'report.md'), renderMarkdown(summary));
+  await writeJson(path.join(outputDir, 'environment.json'), environment, redact);
+  await writeJson(path.join(outputDir, 'summary.json'), summary, redact);
+  await fs.writeFile(path.join(outputDir, 'report.md'), renderMarkdown(redact(summary)));
   console.log(`完成：${validRuns.length}/${options.runs} 个有效样本，${failures.length} 次失败`);
-  console.log(`报告：${path.join(outputDir, 'report.md')}`);
-  console.log(`数据：${path.join(outputDir, 'summary.json')}`);
+  console.log(`报告：${redact(path.join(outputDir, 'report.md'))}`);
+  console.log(`数据：${redact(path.join(outputDir, 'summary.json'))}`);
   if (validRuns.length < options.runs) process.exitCode = 1;
 }
 
-await main();
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  try { await main(); }
+  catch (error) {
+    console.error(sanitizeText(error.message));
+    process.exitCode = 1;
+  }
+}

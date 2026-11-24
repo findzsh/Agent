@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-const SENSITIVE_QUERY_KEYS = /^(access[_-]?token|auth|authorization|code|credential|jwt|key|password|secret|signature|ticket|token)$/i;
+const SENSITIVE_QUERY_KEYS = /^((?:access|refresh|id)[_-]?token|api[_-]?key|session(?:[_-]?id)?|auth|authorization|code|credential|jwt|key|password|secret|signature|ticket|token)$/i;
 
 export function round(value, digits = 2) {
   if (!Number.isFinite(value)) return null;
@@ -34,13 +34,57 @@ export function aggregateMetric(values, digits = 2) {
 export function sanitizeUrl(value) {
   try {
     const url = new URL(value);
-    for (const key of url.searchParams.keys()) {
+    url.username = "";
+    url.password = "";
+    for (const key of [...url.searchParams.keys()]) {
       if (SENSITIVE_QUERY_KEYS.test(key)) url.searchParams.set(key, 'REDACTED');
     }
+    // fragment 可包含 OAuth 凭据或 SPA 路由中的私密参数，产物中统一隐藏。
+    if (url.hash) url.hash = "REDACTED";
     return url.toString();
   } catch {
     return value;
   }
+}
+
+export function sanitizeText(value) {
+  return String(value).replace(/https?:\/\/[^\s<>"'`]+/g, url => sanitizeUrl(url));
+}
+
+export function createRedactor(inputUrl) {
+  const secrets = new Set();
+  if (inputUrl) {
+    const url = new URL(inputUrl);
+    for (const [key, value] of url.searchParams) {
+      if (SENSITIVE_QUERY_KEYS.test(key) && value) secrets.add(value);
+    }
+    if (url.username) secrets.add(decodeURIComponent(url.username));
+    if (url.password) secrets.add(decodeURIComponent(url.password));
+    if (url.hash) {
+      const fragment = url.hash.slice(1);
+      for (const [key, value] of new URLSearchParams(fragment.replace(/^.*?\?/, ''))) {
+        if (SENSITIVE_QUERY_KEYS.test(key) && value) secrets.add(value);
+      }
+    }
+  }
+  const variants = [...secrets].flatMap(value => [value, encodeURIComponent(value)])
+    .sort((a, b) => b.length - a.length);
+  const redact = value => {
+    if (typeof value === 'string') {
+      if (value.startsWith('data:image/')) return '[截图已省略]';
+      let text = sanitizeText(value);
+      for (const secret of variants) text = text.split(secret).join('REDACTED');
+      return text;
+    }
+    if (Array.isArray(value)) return value.map(redact);
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+        sanitizeText(key), SENSITIVE_QUERY_KEYS.test(key) && typeof item === 'string' ? 'REDACTED' : redact(item),
+      ]));
+    }
+    return value;
+  };
+  return redact;
 }
 
 function processGroup(type) {
@@ -292,7 +336,7 @@ ${metricRows}
 
 ## CPU 占用
 
-> CPU 的 100% 表示占满一个逻辑核心。loading 是 Lighthouse 正式采集窗口，包含采集开销；settled 是采集完成后的稳定观察窗口。
+> CPU 的 100% 表示占满一个逻辑核心。loading 是 Lighthouse 正式采集窗口，包含采集开销；settled 是新标签页重新导航后的稳定观察窗口，沿用该轮设备模拟；第二次导航的缓存与存储状态可能不同。
 
 | 进程组 | loading 平均值中位数 | loading 峰值中位数 | settled 平均值中位数 | settled 峰值中位数 |
 | --- | ---: | ---: | ---: | ---: |
