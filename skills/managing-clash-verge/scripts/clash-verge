@@ -1,0 +1,65 @@
+#!/usr/bin/env ruby
+
+require "json"
+require_relative "clash_verge"
+
+def usage!
+  warn <<~TEXT
+    用法：
+      clash-verge status
+      clash-verge profile list|current|switch NAME [--apply]
+      clash-verge proxy list|show GROUP|select GROUP NODE [--apply]
+      clash-verge speed NAME [--url URL] [--timeout MS]
+      clash-verge route check DOMAIN
+      clash-verge route add DOMAIN direct|proxy|reject [--exact] [--apply]
+      clash-verge route remove DOMAIN [--apply]
+      clash-verge verify
+  TEXT
+  exit 2
+end
+
+begin
+  args = ARGV.dup
+  apply = !!args.delete("--apply")
+  exact = !!args.delete("--exact")
+  url_index = args.index("--url")
+  url = url_index ? args.slice!(url_index, 2).last : "http://cp.cloudflare.com/generate_204"
+  timeout_index = args.index("--timeout")
+  timeout = timeout_index ? Integer(args.slice!(timeout_index, 2).last) : 5000
+  app = ClashVerge::App.new
+
+  result = if args == ["status"]
+             app.status
+           elsif args == ["profile", "list"]
+             app.list_profiles
+           elsif args == ["profile", "current"]
+             app.list_profiles.find { |item| item["current"] }
+           elsif args.length == 3 && args[0, 2] == ["profile", "switch"]
+             app.switch_profile(args[2], apply: apply)
+           elsif args == ["proxy", "list"]
+             app.groups.map { |item| item.reject { |key, _| key == "nodes" } }
+           elsif args.length == 3 && args[0, 2] == ["proxy", "show"]
+             app.groups.find { |item| item["name"] == args[2] } || raise(ArgumentError, "未找到代理组：#{args[2]}")
+           elsif args.length == 4 && args[0, 2] == ["proxy", "select"]
+             app.select_node(args[2], args[3], apply: apply)
+           elsif args.length == 2 && args[0] == "speed"
+             app.speedtest(args[1], url: url, timeout: timeout)
+           elsif args.length == 3 && args[0, 2] == ["route", "check"]
+             app.check_rule(args[2])
+           elsif args.length == 5 && args[0, 2] == ["route", "add"]
+             usage!
+           elsif args.length == 4 && args[0, 2] == ["route", "add"]
+             app.update_rule(args[2], policy: args[3], exact: exact, apply: apply)
+           elsif args.length == 3 && args[0, 2] == ["route", "remove"]
+             app.update_rule(args[2], remove: true, apply: apply)
+           elsif args == ["verify"]
+             app.verify
+           else
+             usage!
+           end
+
+  puts JSON.pretty_generate(result)
+rescue ArgumentError, RuntimeError, KeyError => e
+  warn "错误：#{e.message}"
+  exit 1
+end

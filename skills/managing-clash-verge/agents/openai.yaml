@@ -1,0 +1,4 @@
+interface:
+  display_name: "管理 Clash Verge"
+  short_description: "切换 Clash Verge 订阅和节点、测速并管理域名分流规则"
+  default_prompt: "使用 $managing-clash-verge 检查 Clash Verge 状态并执行指定的订阅、节点、测速或分流操作。"
