@@ -37,6 +37,15 @@ description: 在 macOS 上部署或迁移 Claude Desktop 的 Code、Magpie 和 K
 
 6. 打开 Magpie 命令返回的 **Claude Magpie.app**，切到 **Code**，新建本机会话，在模型菜单选实际的 Kiro 模型。修改网关后完全退出并重开对应实例。终端版也需要接入时，另行用 `ANTHROPIC_BASE_URL` 和本地网关凭据做单次测试。
 
+### 手动打开第三方推理
+
+用上面的 Magpie 命令自动写入桌面配置时，可以直接打开 **Claude Magpie.app**。需要从 Claude Desktop 界面手动设置或检查网关时，按以下路径操作。
+
+1. 在 macOS 顶部菜单栏选择 **Help → Troubleshooting → Enable Developer Mode**（帮助 → 故障排除 → 启用开发者模式）。Claude Desktop 会重启。
+2. 重启后选择 **Developer → Configure Third-Party Inference…**（开发者 → 配置第三方推理），选择 **Gateway**。
+3. 在 **Gateway base URL** 填写实际本地网关地址，例如 `http://127.0.0.1:3425`，末尾无需加 `/v1`。如界面要求凭据，使用 Magpie 网关凭据。测试连接、保存，再开启新的本地 **Code** 会话验证。
+4. 如果表单只读，检查是否有组织下发的配置。管理员配置优先。
+
 ## 持久走 Clash
 
 1. 在目标机器上确认 Clash 实际的 HTTP 或 mixed 端口、当前订阅可用的代理组以及组的真实出站节点。启用 Clash 登录启动，使用规则模式并维持 TUN 捕获桌面进程。已有 `managing-clash-verge` 技能时，先用其 `status` 和 `proxy list` 检查。
