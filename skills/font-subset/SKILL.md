@@ -1,6 +1,6 @@
 ---
 name: font-subset
-description: 字体按 unicode-range 拆分片并自动校验不丢字，产出分片 woff2、manifest 与 @font-face CSS。**触发场景**："拆字体包 / 拆分字体 / 字体分片 / 字体切片 / unicode-range 子集化 / 字体子集 / 校验丢字 / 分片有没有丢字 / 字体体积优化 / 字体太大加载慢 / 中文字体按需加载 / 给拉丁字体拆 latin 和 rest 两片 / 分片后浏览器像素比对"。内置中日文 9 片预设和按源字体 cmap 自动生成的拉丁 latin/rest 两片配置，5 项字形级校验 + 真实 Chrome 像素比对。**不要用于**：只想压缩单个字体文件格式（ttf→woff2）而不分片、字体授权问题、图标字体按使用量裁剪。
+description: 字体按 unicode-range 拆分片并自动校验不丢字，产出分片 woff2、manifest 与 @font-face CSS。**触发场景**："拆字体包 / 拆分字体 / 字体分片 / 字体切片 / unicode-range 子集化 / 字体子集 / 校验丢字 / 分片有没有丢字 / 字体体积优化 / 字体太大加载慢 / 中文字体按需加载 / 给拉丁字体拆 latin 和 rest 两片 / 分片后浏览器像素比对 / 检查线上字体分片有没有暗病 / 字体体检 / 分片和 unicode-range 对不上"。内置中日文 9 片预设和按源字体 cmap 自动生成的拉丁 latin/rest 两片配置，5 项字形级校验 + 真实 Chrome 像素比对。**不要用于**：只想压缩单个字体文件格式（ttf→woff2）而不分片、字体授权问题、图标字体按使用量裁剪。
 ---
 # font-subset
 
@@ -27,6 +27,7 @@ PY="$SKILL/.venv/bin/python"
 | --- | --- |
 | `scripts/font_subset.py` | 拆分 + 5 项不丢字校验 + 产出 CSS / manifest |
 | `scripts/browser_check.mjs` | 真实 Chrome 中整文件与分片的像素比对 |
+| `scripts/shard_audit.py` | 已部署分片的全量体检：按运行时声明的 unicode-range 对照原始字体，查丢字、字形、度量、特性、跨片拆散 |
 | `scripts/sample_chars.py` | 给像素比对从每片抽样字符、读可变轴（由 browser_check 调用） |
 | `presets/cjk-shards.json` | 中日文 9 片预设 + 字体族独有 extraShards |
 | `setup.sh` | 安装 `.venv`（fonttools、brotli）与 `node_modules`（playwright-core、pngjs、pixelmatch） |
@@ -37,7 +38,7 @@ PY="$SKILL/.venv/bin/python"
 
 | 取值 | 适用 | 说明 |
 | --- | --- | --- |
-| `cjk`（默认） | 中文、日文字体 | 9 片，按命中概率从高到低：`latin`（拉丁/数字/中西文标点/符号）、`cjk-lv1`（GB2312 一级 3755 字）、`cjk-lv2`（二级 3008 字）、`cjk-b1/b2/b3`（基本区非 GB2312，人名地名）、`cjk-extA`、`cjk-compat`（兼容 + 扩展 B 及以上）、`cjk-misc`（假名、注音、部首、CJK 符号）。字体族独有分片放在 `families.<名>.extraShards`，用 `--family` 追加（预设里 `NotoSansJP` 追加 `cjk-extG`） |
+| `cjk`（默认） | 中文、日文字体 | 9 片，按命中概率从高到低：`latin`（拉丁/数字/中西文标点/符号）、`cjk-lv1`（GB2312 一级 3755 字）、`cjk-lv2`（二级 3008 字）、`cjk-b1/b2/b3`（基本区非 GB2312，人名地名）、`cjk-extA`、`cjk-compat`（兼容 + 扩展 B 及以上）、`cjk-misc`（假名、部首、CJK 符号）。注音符号（U+3100-312F、U+31A0-31BF）放在 `latin` 片，和组合声调同片，注音标调的 GPOS mark 定位才能生效。字体族独有分片放在 `families.<名>.extraShards`，用 `--family` 追加（预设里 `NotoSansJP` 追加 `cjk-extG`，`SourceHanSerif` 追加 `cjk-b4` = U+9FF0-9FFF） |
 | `latin-rest` | 拉丁字体 | 按源字体 cmap 自动生成两片：`latin` = Google Fonts latin 子集范围；`rest` = 源字体 cmap 减去 latin 后合并成的连续区间，只列字体实际有的字 |
 | JSON 路径 | 自定义 | 格式同 `presets/cjk-shards.json`：`{"shardOrder": [...], "shards": {"名": "U+0041-005A,..."}, "families": {...}}`。项目里已有分片配置（例如和前端 FontInjector 共用的一份）时，直接传那份，保证 CSS 与运行时声明同源 |
 
@@ -112,10 +113,36 @@ node "$SKILL/scripts/browser_check.mjs" --font <源字体> --css <输出目录>/
 - 分片文件需用户自行上传到 CDN 的 `--cdn-base` 目录，上传后可用 `--remote` 再跑一次第 3 步，确认线上 URL 可访问、CORS 正常
 - 保留原整文件：不支持 unicode-range 分片的场景（如导出 PDF、Canvas / WebGL 绘制文字、部分小程序或老旧内核、需要整包下发的离线包）仍需引用整文件
 
+### 5. 已上线分片体检（`shard_audit.py`）
+
+分片上线后，或要排查「某些字/组合显示不对」时，用它对照原始字体检查「线上实际声明的 unicode-range + 实际部署的文件」这一组合。font_subset.py 的校验只覆盖它自己这次切出的产物，发现不了文件与声明不同源、跨片拆散组合符号这类问题。
+
+```bash
+"$PY" "$SKILL/scripts/shard_audit.py" tasks.json [--report-dir reports] [--jobs 6]
+```
+
+`tasks.json` 是任务数组，每项：`name`、`src`（原始字体）、`shards`（`[{file, range}]`，`range` 填运行时代码里真正声明的 unicode-range，不要填切分时用的配置）、可选 `full`（整文件兜底）、可选 `intended_range`（只截取部分字符的字体）。相对路径按 tasks.json 所在目录解析。原始字体要找最初的源文件（官方发布包、设计给的 ttf），不要拿已部署的整文件当源。
+
+检查：丢字（声明范围内、且该片文件里确实有）、逐字轮廓与步进宽度（可变字体默认位置、各轴单独极值和全部轴同时极值，并核对 fvar 轴定义）、行高度量、所有片都丢掉的 OpenType 特性、现实文字组合的跨片拆散（拉丁/IPA、希腊/西里尔、注音、假名、阿拉伯/希伯来 + 组合符号）。跨片连字只计数提示。退出码 1 表示有问题。实测 31 个字体族/字重（含 7 档思源宋体 OTF）约 2 分钟，建议后台跑。
+
+体检报告的跨片拆散只是「没有任何一片同时覆盖」的静态推断，修完后还要在 Chrome 里按单个字符簇逐个渲染，用 CDP `CSS.getPlatformFontsForNode` 确认整组都由目标字体绘制，并与整文件像素比对。
+
 ## 常见坑
 
 - **unicode-range 不能覆盖整个 Unicode**：最后一片写成 `U+0000-10FFFF` 之类的兜底范围，页面上任何该字体没有的字（如中文）都会命中它，浏览器会白白下载这一片后再回退。`latin-rest` 的 rest 只列源字体实际有的码点，就是为了避免这一点。
 - **跨片 kerning / 连字丢失属预期**：两个字分在不同分片时，它们之间的字距调整和连字无法生效（浏览器按片分别排版）。所以像素比对只对混排段做报告；拉丁字体的常用组合要放在同一片（latin 片已覆盖英文常用字符）。
+- **组合附加符号必须和它修饰的基字母同片**：组合附加符号（U+0300-036F、U+1DC0-1DFF 等，如组合声调 ◌́ ◌̌）要和前面的基字母在同一个字体文件里排版才能定位。两者分在不同分片时，没有任何一片能独立排出这个字符组合，浏览器会把整组交给另一个同时有这两个字的字体（常见是系统字体 PingFang SC），声调随之错位。有预组合形式的组合（a + ◌́ → á）浏览器会先合成预组合字符，不受影响；没有预组合形式的（拼音的 ɑ̌、m̀、ê̌，IPA 的 ə̃ 等）存在字体回退或定位异常风险，需按字符簇实测。规则：**每个含字母的分片都收录字体里全部组合附加符号**（与其他片重叠，CSS 允许重叠，浏览器按字符簇挑能完整覆盖的那一片）。实例：Inter 原先 a-z 在 latin 片、组合声调在 ipa / rest 片，`m̀`、`ɑ̌` 都被整组换成 PingFang；三片都收录全部组合符号后修复，latin 片 103KB → 151KB。确认这些片带上 GPOS `mark` / `mkmk`。font_subset.py 的校验 2 不允许范围重叠，这种片要直接调用 `make_shard` 单独生成，再用 `shard_audit.py` 和 Chrome 字符簇比对验证。CJK 预设的 latin 片本身就含 U+0000-036F，不受影响；注音符号与组合声调同理，已放进 latin 片
+- **排查「到底用了哪个字体」**：Chrome DevTools → Elements → Computed 面板底部的 Rendered fonts 会列出每个字体实际绘制的字形数，出现系统字体就说明有字回退了。脚本里用 CDP `CSS.getPlatformFontsForNode` 能拿到同样的结果。只看 `font-family` 的计算值判断不了。
+- **源字体有私用区字符**：部分中文字体（如方正）在 U+E000-F8FF 私用区放了欧元符号、ḿ 等字形，预设范围不包含这一段，校验 1 会报码点。给该字体族加 `extraShards`（如 `cjk-pua: U+E000-F8FF`），不要放大公共范围。
+- **只截取部分字符时，先截子集再拆分**：只要源字体里的一部分字（如拼音字体只保留字母和带声调字母）时，先用 `fontTools.subset --unicodes=... --layout-features='*'` 截出子集字体，再把它当源字体，配合只有一片的自定义 `--shards` JSON 运行 `font_subset.py`，这样仍有 5 项校验；交付前再用原字体逐字比对轮廓和步进宽度。
+- **子集不含空格时像素比对会整行偏移**：分片里没有空格（U+0020）时，浏览器用后备字体决定这一行的基线，整行上下错开，字形本身其实一致，比对会报像素差。比对时临时把 `U+0020` 加进 CSS 的 `unicode-range`（只改比对用的 CSS，不进产物），像素差归零即可判定通过。
+- **自写渲染脚本要用文件页面加载本地字体**：Playwright 的 `page.setContent` 页面是 `about:blank`，`url('file://...')` 加载不到，所有行都会是后备字体、看起来完全一样。先把 HTML 写成文件再 `page.goto('file://...')`，并检查 `document.fonts` 每个 FontFace 都是 `loaded`。
+- **改了已上线的字体文件要换版本目录**：字体通常以 `Cache-Control: public, max-age=31536000, immutable` 下发，同名覆盖后即使刷新了 CDN，用户浏览器里的旧文件也会继续用一年，新旧文件与新声明混用会丢字。字体文件一有改动就整体复制到新版本目录（如 `fonts/v1` → `fonts/v2`，未改动的文件原样复制），代码前缀一起切换，不在原目录覆盖。上传后分别核对源站与 CDN 的 SHA-256（目录里放 `SHA256SUMS` 方便 `shasum -c`）。
+- **分片文件的切分边界必须与运行时声明的 unicode-range 同源**：文件里有这个字、但浏览器按声明范围去另一片找，结果哪片都取不到。实例：思源宋体 v1 分片用另一套 b1/b2/b3 边界切出，U+6B1D 在 b1 文件里、却声明在 b2 范围，加上 U+9FF0-9FFC 不在任何声明范围，共 34 个字永远显示不出。font_subset.py 的 5 项校验只能证明「文件 = 源字体 ∩ 切分配置」，证明不了切分配置就是线上声明，所以：切分时直接传前端共用的那份配置，上线后用 `shard_audit.py` 按线上声明复查。
+- **重叠的范围只列字体实际有的码点**：给分片追加组合符号时，不要整段写 `U+0300-036F`，字体没有的码点也会让浏览器去下载这一片；按源字体 cmap 合并出实际有的区间。
+- **改公共分片范围要重切所有共用它的字体族**：例如把注音从 cjk-misc 移到 latin，Puhui / 思源 / NotoSansJP / ChillKai 的 latin 与 misc 片都要重切，否则声明说 latin 有注音、旧 latin 文件却没有，同样丢字。客户端若内置了旧分片（移动端本机字体服务），声明改了而客户端文件没更新也会丢字，要同步通知客户端更新字体包。
+- **`browser_check.mjs --text` 只放同一片的字、不要带空格**：空格在 latin 片，文本里的字分属多片时严格段会因跨片字距报像素差。zsh 里传可选参数要用数组（`extra=(--text "$t"); node ... "${extra[@]}"`），`${t:+--text "$t"}` 会把整串当成一个参数。
+- **原字体本身缺的字不算分片问题**：例如 Inter 没有 U+032A、U+032F，`t̪`、`i̯` 用整文件也会回退。字符簇比对时整文件与分片回退结果一致即可，不要为此往分片里塞东西。
 - **分片总和大于原文件属正常**：每片都要带一份字体表头、OpenType 特性表和可变字体的变体数据，例如 Inter 0.33MB 拆成 latin 103KB + rest 306KB。用户只会下载命中的片，看单片体积即可。
 - **校验失败不得产出**：任何一项校验不通过都不要交付，也不要手工拼 CSS 绕过。按报错里的码点扩大分片范围或加 `extraShards` 后重跑。
 - **CSS 字重与源字体一致**：可变字体 `--css-weight` 写轴范围（如 `"100 900"`），否则浏览器只在声明的单一字重上使用该字体，其他字重会合成加粗。
